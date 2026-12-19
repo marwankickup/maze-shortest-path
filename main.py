@@ -1,5 +1,10 @@
+import gc
 import os
 from collections import deque
+
+# All structures built below are acyclic, so reference counting alone
+# reclaims them; the cyclic collector only adds scanning overhead.
+gc.disable()
 
 # '#' -> '0', '.' -> '1', '\n' -> '0', 'S' -> '1', 'E' -> '1'
 _TBL_BITS = bytes.maketrans(b"#.\nSE", b"01011")
