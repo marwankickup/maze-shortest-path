@@ -1,185 +1,362 @@
 import os
+from collections import deque
 
-# Byte translation for the cell grid: wall / newline -> 1 (blocked),
-# open cell -> 0 (free); visited cells are marked 1 as the search runs.
-_TAB_GRID = bytes.maketrans(b"#\n.SE", b"\x01\x01\x00\x00\x00")
-# Byte translation for the bitset grid: wall / newline -> '0', open -> '1'.
-_TAB_BITS = bytes.maketrans(b"#\n.SE", b"00111")
-
-
-def solve(chunk):
-    """Shortest S->E path length in one maze chunk, or -1.
-
-    chunk: the maze rows joined by b'\n' (no trailing newline).
-    Cell index i = r * stride + c with stride = C + 1, matching the raw
-    byte offsets in chunk (the newline of each row is the padding column).
-    """
-    nl = chunk.find(b"\n")
-    if nl < 0:
-        rows = 1
-        cols = len(chunk)
-    else:
-        cols = nl
-        rows = chunk.count(b"\n") + 1
-    stride = cols + 1
-    s = chunk.find(b"S")
-    e = chunk.find(b"E")
-
-    # S next to E.
-    diff = s - e
-    if diff == 1 or diff == -1 or diff == stride or diff == -stride:
-        return 1
-
-    sr, sc = divmod(s, stride)
-    er, ec = divmod(e, stride)
-    manhattan = abs(sr - er) + abs(sc - ec)
-
-    # Single row or single column: the only route is the straight segment.
-    if rows == 1 or cols == 1:
-        lo, hi = (s, e) if s < e else (e, s)
-        return -1 if b"#" in chunk[lo:hi] else manhattan
-
-    # No walls at all: the Manhattan distance is the answer.
-    if b"#" not in chunk:
-        return manhattan
-
-    # Small mazes: the cell search finishes before a bitset would pay off.
-    if len(chunk) < 4096:
-        return _cell_bfs(chunk, stride, s, e)
-
-    # Build the open-cell bitmask once; it drives the strategy choice.
-    # Bit position of cell i is L-1-i (int() reads the leftmost bit first).
-    mask = int(chunk.translate(_TAB_BITS), 2)
-    open_count = mask.bit_count()
-
-    # Corridor share: fraction of open cells with at most two open
-    # neighbours. Corridor mazes (perfect mazes, serpentines) have long
-    # paths, where a level-at-a-time bitset search pays whole-grid cost
-    # per step; the cell search visits each cell once and wins there.
-    a = mask & (mask << 1)
-    b = mask & (mask >> 1)
-    c = mask & (mask << stride)
-    d = mask & (mask >> stride)
-    ge3 = (a & b & c) | (a & b & d) | (a & c & d) | (b & c & d)
-    if ge3.bit_count() * 20 < open_count * 9:  # corridor share above 55%
-        return _cell_bfs(chunk, stride, s, e)
-
-    ans = _bitset(mask, len(chunk), stride, s, e, open_count)
-    if ans is None:  # bitset search gave up: restart with the cell search
-        return _cell_bfs(chunk, stride, s, e)
-    return ans
+# '#' -> '0', '.' -> '1', '\n' -> '0', 'S' -> '1', 'E' -> '1'
+_TBL_BITS = bytes.maketrans(b"#.\nSE", b"01011")
+# '#' -> 1, anything else -> 0
+_TBL_ST = bytes(1 if i == 35 else 0 for i in range(256))
 
 
-def _bitset(mask, length, stride, s, e, open_count):
-    """Level-at-a-time BFS over the whole grid as one big integer.
-
-    Each level widens the frontier by one step in all four directions with
-    a handful of C-speed big-int operations. Returns the distance, -1 when
-    E is unreachable, or None when the search looks corridor-bound (the
-    frontier stays tiny while the level count grows, or the work done
-    already rivals a full cell search), so the caller can restart with
-    the cell search instead of paying whole-grid cost per step.
-    """
-    s_bit = 1 << (length - 1 - s)
-    e_bit = 1 << (length - 1 - e)
-    frontier = s_bit
-    avail = mask ^ s_bit  # open cells not yet reached
-    dist = 0
-    digits = (length + 29) // 30  # big-int size unit, ~ level cost
-    budget = open_count * 60  # switch when dist * digits passes this
-    while frontier:
-        dist += 1
-        frontier = (
-            (frontier << 1) | (frontier >> 1) | (frontier << stride) | (frontier >> stride)
-        ) & avail
-        if frontier & e_bit:
-            return dist
-        avail ^= frontier
-        # Corridor check, early only: a frontier still tiny after 128
-        # steps (or after 512) means a long winding path, where the cell
-        # search is far cheaper. Late in the search a shrinking frontier
-        # is normal (it closes in on E), so no checks past 512 besides
-        # the overall work budget.
-        if dist == 128:
-            if frontier.bit_count() < 16:
-                return None
-        elif dist == 512:
-            if frontier.bit_count() < 24:
-                return None
-        elif dist & 255 == 0 and dist * digits > budget:
-            return None
-    return -1
-
-
-def _cell_bfs(chunk, stride, s, e):
-    """Breadth-first search over flat cell indices, one cell at a time.
-
-    The grid is a bytearray (0 = open and unreached, 1 = wall or reached)
-    padded with one wall row at the top and bottom; the newline column
-    and those rows make every neighbour index land on a wall instead of
-    wrapping, so the inner loop needs no bounds checks. The queue is a
-    list read through a head index, with -1 sentinels marking level
-    boundaries, which keeps the per-level overhead near zero even when a
-    corridor maze has tens of thousands of one-cell levels.
-    """
-    grid = bytearray(b"\x01" * stride + chunk.translate(_TAB_GRID) + b"\x01" * stride)
-    s += stride
-    e += stride
-    grid[s] = 1
-    queue = [s, -1]
-    ap = queue.append
-    head = 0
-    dist = 0
-    g = grid
-    while head < len(queue):
-        cell = queue[head]
-        head += 1
-        if cell < 0:
-            dist += 1
-            if head < len(queue):
+def _deque_finish(st, W, frontier, depth, E):
+    """Plain BFS continuation from one side's frontier (level markers
+    in the deque). st holds 1/2 for walls and visited cells."""
+    q = deque(frontier)
+    q.append(-1)
+    d = depth
+    ap = q.append
+    pp = q.popleft
+    while q:
+        v = pp()
+        if v < 0:
+            d += 1
+            if q:
                 ap(-1)
             continue
-        if cell == e:
-            return dist
-        n = cell - 1
-        if not g[n]:
-            g[n] = 1
-            ap(n)
-        n = cell + 1
-        if not g[n]:
-            g[n] = 1
-            ap(n)
-        n = cell - stride
-        if not g[n]:
-            g[n] = 1
-            ap(n)
-        n = cell + stride
-        if not g[n]:
-            g[n] = 1
-            ap(n)
+        nd = d + 1
+        nv = v - 1
+        if st[nv] == 0:
+            if nv == E:
+                return nd
+            st[nv] = 2
+            ap(nv)
+        nv = v + 1
+        if st[nv] == 0:
+            if nv == E:
+                return nd
+            st[nv] = 2
+            ap(nv)
+        nv = v - W
+        if st[nv] == 0:
+            if nv == E:
+                return nd
+            st[nv] = 2
+            ap(nv)
+        nv = v + W
+        if st[nv] == 0:
+            if nv == E:
+                return nd
+            st[nv] = 2
+            ap(nv)
     return -1
+
+
+def solve_cell(chunk, R, C, si, ei):
+    """Bidirectional level BFS on a wall-padded grid.
+
+    stA marks walls and S-side cells (2); stB marks walls and E-side
+    cells (2). A neighbour with stA 0 is free for the S side unless
+    stB is 2, which means the searches meet there. The exact meeting
+    distance comes from scanning the other side's retained frontier
+    levels for the contacted cell. If both frontiers stay narrow
+    (corridor mazes), per-level list overhead dominates, so the
+    search switches to a deque BFS continuing from the S side.
+    """
+    W = C + 2
+    H = R + 2
+    grid = bytearray(b"#" * W)
+    grid *= H
+    mv = memoryview(chunk)
+    base = W + 1
+    off = 0
+    step = C + 1
+    for _ in range(R):
+        grid[base:base + C] = mv[off:off + C]
+        base += W
+        off += step
+    stA = grid.translate(_TBL_ST)
+    stB = bytearray(stA)
+    sr, sc = divmod(si, step)
+    er, ec = divmod(ei, step)
+    S = (sr + 1) * W + sc + 1
+    E = (er + 1) * W + ec + 1
+    stA[S] = 2
+    stB[E] = 2
+    fa = [S]
+    fb = [E]
+    hista = [fa]
+    histb = [fb]
+    da = 0
+    db = 0
+    last_a_db = 0
+    last_b_da = 0
+    gen = 2
+    checked = False
+    while fa and fb:
+        if not checked and da + db >= 300:
+            checked = True
+            if gen < 3000:
+                return _deque_finish(stA, W, fa, da, E)
+        if len(fa) <= len(fb):
+            nf = []
+            ap = nf.append
+            contacts = None
+            for v in fa:
+                nv = v - 1
+                if stA[nv] == 0:
+                    if stB[nv] == 2:
+                        if contacts is None:
+                            contacts = [nv]
+                        else:
+                            contacts.append(nv)
+                    else:
+                        stA[nv] = 2
+                        ap(nv)
+                nv = v + 1
+                if stA[nv] == 0:
+                    if stB[nv] == 2:
+                        if contacts is None:
+                            contacts = [nv]
+                        else:
+                            contacts.append(nv)
+                    else:
+                        stA[nv] = 2
+                        ap(nv)
+                nv = v - W
+                if stA[nv] == 0:
+                    if stB[nv] == 2:
+                        if contacts is None:
+                            contacts = [nv]
+                        else:
+                            contacts.append(nv)
+                    else:
+                        stA[nv] = 2
+                        ap(nv)
+                nv = v + W
+                if stA[nv] == 0:
+                    if stB[nv] == 2:
+                        if contacts is None:
+                            contacts = [nv]
+                        else:
+                            contacts.append(nv)
+                    else:
+                        stA[nv] = 2
+                        ap(nv)
+            da += 1
+            gen += len(nf)
+            if contacts is not None:
+                cs = set(contacts)
+                k = last_a_db
+                while True:
+                    hit = False
+                    for x in histb[k]:
+                        if x in cs:
+                            hit = True
+                            break
+                    if hit:
+                        break
+                    k += 1
+                return da + k
+            last_a_db = db
+            hista.append(nf)
+            fa = nf
+        else:
+            nf = []
+            ap = nf.append
+            contacts = None
+            for v in fb:
+                nv = v - 1
+                if stB[nv] == 0:
+                    if stA[nv] == 2:
+                        if contacts is None:
+                            contacts = [nv]
+                        else:
+                            contacts.append(nv)
+                    else:
+                        stB[nv] = 2
+                        ap(nv)
+                nv = v + 1
+                if stB[nv] == 0:
+                    if stA[nv] == 2:
+                        if contacts is None:
+                            contacts = [nv]
+                        else:
+                            contacts.append(nv)
+                    else:
+                        stB[nv] = 2
+                        ap(nv)
+                nv = v - W
+                if stB[nv] == 0:
+                    if stA[nv] == 2:
+                        if contacts is None:
+                            contacts = [nv]
+                        else:
+                            contacts.append(nv)
+                    else:
+                        stB[nv] = 2
+                        ap(nv)
+                nv = v + W
+                if stB[nv] == 0:
+                    if stA[nv] == 2:
+                        if contacts is None:
+                            contacts = [nv]
+                        else:
+                            contacts.append(nv)
+                    else:
+                        stB[nv] = 2
+                        ap(nv)
+            db += 1
+            gen += len(nf)
+            if contacts is not None:
+                cs = set(contacts)
+                k = last_b_da
+                while True:
+                    hit = False
+                    for x in hista[k]:
+                        if x in cs:
+                            hit = True
+                            break
+                    if hit:
+                        break
+                    k += 1
+                return db + k
+            last_b_da = da
+            histb.append(nf)
+            fb = nf
+    return -1
+
+
+def solve_bits(chunk, R, C, si, ei, cap):
+    """Bidirectional bit-parallel BFS over one big int.
+
+    Bit layout: stride W=C+1 bits per row, the extra bit per row is
+    the newline translated to '0', acting as a guard so horizontal
+    shifts never wrap. Returns None if the level cap is exceeded
+    (caller falls back to the cell solver).
+    """
+    W = C + 1
+    total = R * W
+    bits = chunk.translate(_TBL_BITS)
+    if len(bits) < total:
+        bits += b"0" * (total - len(bits))
+    openm = int(bits, 2)
+    fa = 1 << (total - 1 - si)
+    fb = 1 << (total - 1 - ei)
+    va = fa
+    vb = fb
+    ava = openm & ~va
+    avb = openm & ~vb
+    hista = [fa]
+    histb = [fb]
+    bca = 1
+    bcb = 1
+    da = 0
+    db = 0
+    while True:
+        if da + db > cap:
+            return None
+        if bca <= bcb:
+            nf = ((fa << 1) | (fa >> 1) | (fa << W) | (fa >> W)) & ava
+            if not nf:
+                return -1
+            da += 1
+            contact = nf & vb
+            if contact:
+                k = 0
+                for h in histb:
+                    if contact & h:
+                        break
+                    k += 1
+                return da + k
+            va |= nf
+            ava ^= nf
+            hista.append(nf)
+            fa = nf
+            bca = nf.bit_count()
+        else:
+            nf = ((fb << 1) | (fb >> 1) | (fb << W) | (fb >> W)) & avb
+            if not nf:
+                return -1
+            db += 1
+            contact = nf & va
+            if contact:
+                k = 0
+                for h in hista:
+                    if contact & h:
+                        break
+                    k += 1
+                return db + k
+            vb |= nf
+            avb ^= nf
+            histb.append(nf)
+            fb = nf
+            bcb = nf.bit_count()
+
+
+def solve_maze(chunk):
+    C = chunk.find(b"\n")
+    if C < 0:
+        C = len(chunk)
+        R = 1
+    else:
+        R = chunk.count(b"\n") + (0 if chunk.endswith(b"\n") else 1)
+    si = chunk.find(b"S")
+    ei = chunk.find(b"E")
+    step = C + 1
+    sr, sc = divmod(si, step)
+    er, ec = divmod(ei, step)
+    man = abs(sr - er) + abs(sc - ec)
+    if man == 1:
+        return 1
+    walls = chunk.count(b"#")
+    if walls == 0:
+        return man
+    cells = R * C
+    if cells >= 8000 and man <= 2500:
+        density = walls / cells
+        if density < 0.42:
+            # Cost model from local benchmarks: bit-parallel cost grows
+            # with path length x grid bits, cell BFS cost with the
+            # explored area (about 0.6 * L^2, capped at open cells).
+            lest = man * (1.0 + 1.5 * density)
+            nsb = 0.15 + 0.75 * cells / 400000.0
+            bits_cost = cells * 1.4 + lest * cells * nsb
+            explored = 0.6 * lest * lest
+            open_cells = cells - walls
+            if explored > open_cells:
+                explored = open_cells
+            cell_cost = 400.0 * (explored + 500)
+            if bits_cost < 0.8 * cell_cost:
+                cap = int(1.3 * lest) + 100
+                if cap < 300:
+                    cap = 300
+                elif cap > 2500:
+                    cap = 2500
+                ans = solve_bits(chunk, R, C, si, ei, cap)
+                if ans is not None:
+                    return ans
+    return solve_cell(chunk, R, C, si, ei)
 
 
 def main():
-    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
     name = None
-    for entry in sorted(os.listdir(in_dir)):
-        if entry.endswith(".in"):
-            name = entry
+    for fn in os.listdir(in_dir):
+        if fn.endswith(".in"):
+            name = fn
             break
     if name is None:
-        name = sorted(os.listdir(in_dir))[0]
-    with open(os.path.join(in_dir, name), "rb") as fh:
-        data = fh.read()
-    if data.endswith(b"\n"):
-        data = data[:-1]
-    answers = [solve(chunk) for chunk in data.split(b"\n\n")]
-    os.makedirs(out_dir, exist_ok=True)
+        name = os.listdir(in_dir)[0]
+    with open(os.path.join(in_dir, name), "rb") as f:
+        data = f.read()
+    out = []
+    ap = out.append
+    for chunk in data.split(b"\n\n"):
+        if chunk:
+            ap(str(solve_maze(chunk)))
     out_name = name[:-3] + ".out" if name.endswith(".in") else name + ".out"
-    with open(os.path.join(out_dir, out_name), "wb") as fh:
-        fh.write(("\n".join(map(str, answers)) + "\n").encode())
+    with open(os.path.join(out_dir, out_name), "wb") as f:
+        f.write(("\n".join(out) + "\n").encode())
 
 
-if __name__ == "__main__":
-    main()
+main()
